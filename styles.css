@@ -1359,3 +1359,38 @@ button {
 .review-item.is-wrong {
   border-left: 4px solid var(--danger);
 }
+
+/* Practice Sub-navigation Pills */
+.subnav-pills {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  padding: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-sm);
+}
+
+.subnav-pill {
+  min-height: 44px;
+  padding: 10px 14px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  font-weight: 700;
+  transition: all 0.16s ease;
+}
+
+.subnav-pill:hover {
+  color: var(--text);
+  background: var(--bg-soft);
+}
+
+.subnav-pill.active {
+  background: var(--primary);
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(79, 70, 229, 0.24);
+}

@@ -13,6 +13,7 @@
 
   const defaultState = () => ({
     rulesSeen: false,
+    studiedIds: [],
     completedIds: [],
     wrongIds: [],
     attempts: {}, // { [id]: { correct: number, wrong: number } }
@@ -29,12 +30,25 @@
 
   let state = loadState();
   let activeTab = "dashboard";
+  let practiceViewMode = "setup"; // setup | review
 
   // Active Practice Session state
   let practiceSession = null;
   // Active Mock Exam state
   let examSession = null;
   let examTimerInterval = null;
+
+  // Learned questions review state
+  let reviewState = {
+    search: "",
+    chapter: "all",
+    level: "all",
+    status: "all", // all | done | wrong
+    displayMode: "list", // list | card
+    hideAnswers: false,
+    cardIndex: 0,
+    revealedIds: new Set()
+  };
 
   // Bank explorer filters
   let bankFilters = {
@@ -52,15 +66,22 @@
       if (!raw) return defaultState();
       const parsed = JSON.parse(raw);
       const base = defaultState();
+      const completedIds = Array.isArray(parsed.completedIds)
+        ? [...new Set(parsed.completedIds)].filter((id) => QUESTION_MAP.has(id))
+        : [];
+      const wrongIds = Array.isArray(parsed.wrongIds)
+        ? [...new Set(parsed.wrongIds)].filter((id) => QUESTION_MAP.has(id))
+        : [];
+      const rawStudied = Array.isArray(parsed.studiedIds) ? parsed.studiedIds : [];
+      const studiedIds = [...new Set([...rawStudied, ...completedIds, ...wrongIds])]
+        .filter((id) => QUESTION_MAP.has(id))
+        .sort((a, b) => a - b);
       return {
         ...base,
         ...parsed,
-        completedIds: Array.isArray(parsed.completedIds)
-          ? [...new Set(parsed.completedIds)].filter((id) => QUESTION_MAP.has(id))
-          : [],
-        wrongIds: Array.isArray(parsed.wrongIds)
-          ? [...new Set(parsed.wrongIds)].filter((id) => QUESTION_MAP.has(id))
-          : [],
+        studiedIds,
+        completedIds,
+        wrongIds,
         attempts: parsed.attempts && typeof parsed.attempts === "object" ? parsed.attempts : {},
         examHistory: Array.isArray(parsed.examHistory) ? parsed.examHistory : [],
         settings: { ...base.settings, ...(parsed.settings || {}) }
@@ -222,6 +243,22 @@
     }));
   }
 
+  function markStudied(ids) {
+    const idList = Array.isArray(ids) ? ids : [ids];
+    const set = new Set(state.studiedIds);
+    let changed = false;
+    idList.forEach((id) => {
+      if (QUESTION_MAP.has(id) && !set.has(id)) {
+        set.add(id);
+        changed = true;
+      }
+    });
+    if (changed) {
+      state.studiedIds = Array.from(set).sort((a, b) => a - b);
+      saveState();
+    }
+  }
+
   function startPracticeSession(customQuestionIds = null) {
     let selectedIds = [];
     if (Array.isArray(customQuestionIds) && customQuestionIds.length > 0) {
@@ -235,6 +272,8 @@
       const count = Math.min(state.settings.batchSize, pool.length);
       selectedIds = pool.slice(0, count).map((q) => q.id);
     }
+
+    markStudied(selectedIds[0]);
 
     practiceSession = {
       phase: "study", // study | test | result
@@ -304,12 +343,14 @@
     const wasUnlockedBefore = isExamUnlocked();
     const completedSet = new Set(state.completedIds);
     const wrongSet = new Set(state.wrongIds);
+    const studiedSet = new Set(state.studiedIds);
     let correctCount = 0;
     let newlyCompleted = 0;
     const wrongQuestionIds = [];
     const details = [];
 
     practiceSession.testOrder.forEach((id) => {
+      studiedSet.add(id);
       const q = QUESTION_MAP.get(id);
       const chosenOrig = practiceSession.testAnswers[id] || null;
       const isCorrect = chosenOrig === q.answer;
@@ -339,6 +380,7 @@
       });
     });
 
+    state.studiedIds = Array.from(studiedSet).sort((a, b) => a - b);
     state.completedIds = Array.from(completedSet).sort((a, b) => a - b);
     state.wrongIds = Array.from(wrongSet).sort((a, b) => a - b);
     saveState();
@@ -652,6 +694,9 @@
                 <button class="btn btn-hero-light" type="button" id="dashStartPracticeBtn">
                   ${doneCount < TOTAL_QUESTIONS ? `Ôn luyện tiếp (${state.settings.batchSize} câu)` : "Ôn luyện lại ngân hàng"}
                 </button>
+                <button class="btn btn-hero-glass" type="button" id="dashReviewLearnedBtn">
+                  📖 Xem lại câu đã học (${state.studiedIds.length})
+                </button>
                 <button class="btn btn-hero-glass" type="button" id="dashGoExamBtn">
                   ${unlocked ? "🔓 Vào Thi thử 50 câu" : `🔒 Thi thử (Còn ${remaining} câu)`}
                 </button>
@@ -769,7 +814,19 @@
 
   function renderPractice() {
     if (!practiceSession) {
-      return renderPracticeSetup();
+      return `
+        <div class="stack">
+          <div class="subnav-pills" role="tablist" aria-label="Chế độ ôn luyện">
+            <button type="button" class="subnav-pill ${practiceViewMode === "setup" ? "active" : ""}" id="practiceTabSetupBtn">
+              ⚡ Học & Kiểm tra lượt mới
+            </button>
+            <button type="button" class="subnav-pill ${practiceViewMode === "review" ? "active" : ""}" id="practiceTabReviewBtn">
+              📖 Xem lại câu đã học (${state.studiedIds.length})
+            </button>
+          </div>
+          ${practiceViewMode === "review" ? renderLearnedReview() : renderPracticeSetup()}
+        </div>
+      `;
     }
     if (practiceSession.phase === "study") {
       return renderPracticeStudy();
@@ -778,6 +835,220 @@
       return renderPracticeTest();
     }
     return renderPracticeResult();
+  }
+
+  function getLearnedReviewQuestions() {
+    const studiedSet = new Set(state.studiedIds);
+    const completedSet = new Set(state.completedIds);
+    const wrongSet = new Set(state.wrongIds);
+    const term = reviewState.search.trim().toLowerCase();
+
+    return QUESTIONS.filter((q) => {
+      if (!studiedSet.has(q.id)) return false;
+      if (reviewState.chapter !== "all" && q.chapter !== Number(reviewState.chapter)) return false;
+      if (reviewState.level !== "all" && q.level !== Number(reviewState.level)) return false;
+      if (reviewState.status === "done" && !completedSet.has(q.id)) return false;
+      if (reviewState.status === "wrong" && !wrongSet.has(q.id)) return false;
+      if (term) {
+        const hay = `${q.id} ${q.question} ${q.options.A} ${q.options.B} ${q.options.C} ${q.options.D} ${q.note}`.toLowerCase();
+        if (!hay.includes(term)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderLearnedReview() {
+    const totalStudied = state.studiedIds.length;
+    if (totalStudied === 0) {
+      return `
+        <section class="card lock-hero">
+          <div class="lock-icon-circle" style="background:var(--primary-soft);color:var(--primary);border-color:rgba(79,70,229,0.25);" aria-hidden="true">📖</div>
+          <h2 style="margin:0 0 8px;font-size:21px;">Bạn chưa có câu hỏi nào đã học</h2>
+          <p style="margin:0 auto 20px;max-width:52ch;color:var(--text-secondary);">
+            Mỗi khi bạn mở xem hoặc hoàn thành một lượt học (5, 10 hoặc 20 câu), tất cả câu hỏi đó sẽ được lưu vào đây để bạn xem lại đáp án, ghi chú hoặc kiểm tra lại bất cứ lúc nào.
+          </p>
+          <button class="btn btn-primary" type="button" id="reviewStartFirstBtn">Bắt đầu học lượt đầu tiên →</button>
+        </section>
+      `;
+    }
+
+    const completedSet = new Set(state.completedIds);
+    const wrongSet = new Set(state.wrongIds);
+    const filtered = getLearnedReviewQuestions();
+    const safeIdx = filtered.length > 0 ? Math.min(reviewState.cardIndex, filtered.length - 1) : 0;
+    reviewState.cardIndex = safeIdx;
+
+    return `
+      <div class="stack">
+        <section class="card">
+          <div class="section-header">
+            <div>
+              <h2 class="section-title">Xem lại những câu đã học (${totalStudied} câu)</h2>
+              <p class="section-subtitle">
+                Đã hoàn thành: <strong>${state.completedIds.length}</strong> câu • Cần ôn thêm: <strong>${state.wrongIds.length}</strong> câu
+              </p>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+              <button class="btn btn-sm ${reviewState.displayMode === "list" ? "btn-primary" : "btn-secondary"}" type="button" id="reviewModeListBtn">📋 Danh sách</button>
+              <button class="btn btn-sm ${reviewState.displayMode === "card" ? "btn-primary" : "btn-secondary"}" type="button" id="reviewModeCardBtn">🗂 Từng thẻ (Flashcard)</button>
+            </div>
+          </div>
+
+          <div class="grid-4" style="margin-bottom:14px;">
+            <input type="search" id="reviewSearchInput" class="text-input" placeholder="Tìm trong câu đã học..." value="${escapeHtml(reviewState.search)}" />
+            <select id="reviewChapterSelect" class="select-input">
+              <option value="all">Tất cả 7 chương</option>
+              ${META.chapters.map((c) => `<option value="${c.id}" ${String(reviewState.chapter) === String(c.id) ? "selected" : ""}>${escapeHtml(c.shortName)}</option>`).join("")}
+            </select>
+            <select id="reviewLevelSelect" class="select-input">
+              <option value="all">Tất cả bậc Bloom</option>
+              ${META.levels.map((l) => `<option value="${l.id}" ${String(reviewState.level) === String(l.id) ? "selected" : ""}>${escapeHtml(l.name)}</option>`).join("")}
+            </select>
+            <select id="reviewStatusSelect" class="select-input">
+              <option value="all" ${reviewState.status === "all" ? "selected" : ""}>Tất cả đã học (${totalStudied})</option>
+              <option value="done" ${reviewState.status === "done" ? "selected" : ""}>Đã hoàn thành (${state.completedIds.length})</option>
+              <option value="wrong" ${reviewState.status === "wrong" ? "selected" : ""}>Từng làm sai (${state.wrongIds.length})</option>
+            </select>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-radius:12px;background:var(--bg-soft);border:1px solid var(--border);">
+            <button class="btn btn-secondary btn-sm" type="button" id="reviewToggleHideBtn">
+              ${reviewState.hideAnswers ? "👁 Hiện tất cả đáp án & Ghi chú" : "🙈 Ẩn đáp án để tự nhẩm lại"}
+            </button>
+            ${filtered.length > 0 ? `
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                <span style="font-size:12.5px;color:var(--text-muted);font-weight:600;">Kiểm tra nhanh từ mục lọc:</span>
+                ${[5, 10, 20].map((sz) => `
+                  <button type="button" class="btn btn-outline btn-sm review-retest-btn" data-size="${sz}">
+                    Ôn & Thi ${Math.min(sz, filtered.length)} câu
+                  </button>
+                `).join("")}
+              </div>
+            ` : ""}
+          </div>
+        </section>
+
+        ${filtered.length === 0 ? `
+          <section class="card" style="text-align:center;padding:30px 18px;">
+            <p style="margin:0;color:var(--text-muted);">Không tìm thấy câu đã học nào khớp bộ lọc hiện tại.</p>
+          </section>
+        ` : reviewState.displayMode === "card" ? renderLearnedReviewCard(filtered, safeIdx, completedSet, wrongSet) : renderLearnedReviewList(filtered, completedSet, wrongSet)}
+      </div>
+    `;
+  }
+
+  function renderLearnedReviewCard(filtered, idx, completedSet, wrongSet) {
+    const q = filtered[idx];
+    const ch = getChapterMeta(q.chapter);
+    const lv = getLevelMeta(q.level);
+    const isDone = completedSet.has(q.id);
+    const isWrong = wrongSet.has(q.id);
+    const showAns = !reviewState.hideAnswers || reviewState.revealedIds.has(q.id);
+    const stat = state.attempts[q.id];
+
+    return `
+      <div class="stack">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+            <span style="font-size:13px;font-weight:700;color:var(--text-secondary);">Thẻ ${idx + 1} / ${filtered.length} câu đã học</span>
+            <span style="font-size:12px;color:var(--text-muted);">Bấm số câu để nhảy nhanh</span>
+          </div>
+          <div class="palette-strip">
+            ${filtered.map((item, i) => `
+              <button type="button" class="q-dot review-jump-btn ${i === idx ? "current" : ""}" data-index="${i}">#${item.id}</button>
+            `).join("")}
+          </div>
+        </div>
+
+        <article class="card question-card">
+          <div class="question-meta">
+            <div class="question-tags">
+              <span class="badge badge-neutral">Câu #${q.id}</span>
+              <span class="badge ${getLevelBadgeClass(q.level)}">${escapeHtml(lv.name)}</span>
+              <span class="badge badge-neutral">${escapeHtml(ch.shortName)}</span>
+              ${isDone ? `<span class="badge badge-success">✓ Đã hoàn thành</span>` : isWrong ? `<span class="badge badge-danger">! Cần ôn thêm</span>` : `<span class="badge badge-info">Đã xem</span>`}
+            </div>
+            ${stat ? `<span style="font-size:12.5px;color:var(--text-muted);">Đúng ${stat.correct} • Sai ${stat.wrong}</span>` : ""}
+          </div>
+
+          <h2 class="question-text">${escapeHtml(q.question)}</h2>
+
+          <div class="options-list">
+            ${["A", "B", "C", "D"].map((k) => `
+              <div class="option-display ${showAns && k === q.answer ? "option-correct" : ""}">
+                <span class="option-key">${k}</span>
+                <span>${escapeHtml(q.options[k])}</span>
+              </div>
+            `).join("")}
+          </div>
+
+          ${showAns ? `
+            <div class="note-box">
+              <div><strong>Đáp án đúng: ${q.answer}</strong></div>
+              <div style="margin-top:4px;"><strong>Ghi chú & Tham chiếu:</strong> ${escapeHtml(q.note)}</div>
+            </div>
+          ` : `
+            <div>
+              <button class="btn btn-secondary btn-sm" type="button" id="reviewRevealCardBtn">Hiện đáp án & Ghi chú câu này</button>
+            </div>
+          `}
+
+          <div class="card-footer-nav">
+            <div class="nav-pair">
+              <button class="btn btn-secondary" type="button" id="reviewCardPrevBtn" ${idx === 0 ? "disabled" : ""}>← Câu trước</button>
+              <button class="btn btn-secondary" type="button" id="reviewCardNextBtn" ${idx === filtered.length - 1 ? "disabled" : ""}>Câu tiếp →</button>
+            </div>
+            <button class="btn btn-outline btn-sm review-retest-single-btn" type="button" data-qid="${q.id}">Ôn & Kiểm tra câu này</button>
+          </div>
+        </article>
+      </div>
+    `;
+  }
+
+  function renderLearnedReviewList(filtered, completedSet, wrongSet) {
+    return `
+      <div class="stack" style="gap:12px;">
+        ${filtered.map((q, i) => {
+          const ch = getChapterMeta(q.chapter);
+          const lv = getLevelMeta(q.level);
+          const isDone = completedSet.has(q.id);
+          const isWrong = wrongSet.has(q.id);
+          const showAns = !reviewState.hideAnswers || reviewState.revealedIds.has(q.id);
+          const stat = state.attempts[q.id];
+          return `
+            <article class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                <div class="question-tags">
+                  <span class="badge badge-neutral">${i + 1}. Câu #${q.id}</span>
+                  <span class="badge ${getLevelBadgeClass(q.level)}">${escapeHtml(lv.name)}</span>
+                  <span class="badge badge-neutral">${escapeHtml(ch.shortName)}</span>
+                  ${isDone ? `<span class="badge badge-success">✓ Đã hoàn thành</span>` : isWrong ? `<span class="badge badge-danger">! Cần ôn thêm</span>` : `<span class="badge badge-info">Đã xem</span>`}
+                </div>
+                ${stat ? `<span style="font-size:12px;color:var(--text-muted);">Lịch sử: ${stat.correct} đúng / ${stat.wrong} sai</span>` : ""}
+              </div>
+              <div style="font-weight:700;font-size:15.5px;margin-bottom:12px;">${escapeHtml(q.question)}</div>
+              <div class="options-list">
+                ${["A", "B", "C", "D"].map((k) => `
+                  <div class="option-display ${showAns && k === q.answer ? "option-correct" : ""}" style="padding:10px 12px;font-size:14px;">
+                    <span class="option-key">${k}</span>
+                    <span>${escapeHtml(q.options[k])}</span>
+                  </div>
+                `).join("")}
+              </div>
+              ${showAns ? `
+                <div class="note-box" style="margin-top:12px;padding:10px 12px;font-size:13.2px;">
+                  <strong>Đáp án đúng: ${q.answer}. Ghi chú:</strong> ${escapeHtml(q.note)}
+                </div>
+              ` : `
+                <div style="margin-top:12px;">
+                  <button class="btn btn-secondary btn-sm review-reveal-list-btn" type="button" data-qid="${q.id}">Hiện đáp án & Ghi chú</button>
+                </div>
+              `}
+            </article>
+          `;
+        }).join("")}
+      </div>
+    `;
   }
 
   function renderPracticeSetup() {
@@ -1468,14 +1739,16 @@
     `;
   }
 
-  function renderBank() {
+  function getBankFilteredQuestions() {
+    const studiedSet = new Set(state.studiedIds);
     const completedSet = new Set(state.completedIds);
     const wrongSet = new Set(state.wrongIds);
     const term = bankFilters.search.trim().toLowerCase();
 
-    const filtered = QUESTIONS.filter((q) => {
+    return QUESTIONS.filter((q) => {
       if (bankFilters.chapter !== "all" && q.chapter !== Number(bankFilters.chapter)) return false;
       if (bankFilters.level !== "all" && q.level !== Number(bankFilters.level)) return false;
+      if (bankFilters.status === "studied" && !studiedSet.has(q.id)) return false;
       if (bankFilters.status === "done" && !completedSet.has(q.id)) return false;
       if (bankFilters.status === "pending" && completedSet.has(q.id)) return false;
       if (bankFilters.status === "wrong" && !wrongSet.has(q.id)) return false;
@@ -1485,6 +1758,12 @@
       }
       return true;
     });
+  }
+
+  function renderBank() {
+    const completedSet = new Set(state.completedIds);
+    const wrongSet = new Set(state.wrongIds);
+    const filtered = getBankFilteredQuestions();
 
     return `
       <div class="stack">
@@ -1527,6 +1806,7 @@
             </select>
             <select id="bankStatusSelect" class="select-input">
               <option value="all" ${bankFilters.status === "all" ? "selected" : ""}>Mọi trạng thái</option>
+              <option value="studied" ${bankFilters.status === "studied" ? "selected" : ""}>Đã học (${state.studiedIds.length})</option>
               <option value="pending" ${bankFilters.status === "pending" ? "selected" : ""}>Chưa hoàn thành</option>
               <option value="done" ${bankFilters.status === "done" ? "selected" : ""}>Đã hoàn thành</option>
               <option value="wrong" ${bankFilters.status === "wrong" ? "selected" : ""}>Từng làm sai</option>
@@ -1626,13 +1906,21 @@
             <div class="rule-card">
               <div class="rule-num">5</div>
               <div>
+                <h3>Xem lại những câu đã học bất kỳ lúc nào</h3>
+                <p>Mọi câu đã học được lưu vào mục <strong>Xem lại câu đã học</strong> (trong trang Tổng quan hoặc tab Ôn luyện). Bạn có thể xem dạng danh sách, thẻ lật Flashcard hoặc kiểm tra nhanh lại 5/10/20 câu đã học.</p>
+              </div>
+            </div>
+
+            <div class="rule-card">
+              <div class="rule-num">6</div>
+              <div>
                 <h3>Chống học vẹt theo vị trí đáp án</h3>
                 <p>Chức năng xáo trộn thứ tự câu hỏi và vị trí phương án A/B/C/D khi kiểm tra được bật mặc định, giúp bạn ghi nhớ đúng nội dung kỹ thuật và công thức thay vì nhớ máy móc.</p>
               </div>
             </div>
 
             <div class="rule-card">
-              <div class="rule-num">6</div>
+              <div class="rule-num">7</div>
               <div>
                 <h3>Lưu tiến độ tự động & Sao lưu JSON</h3>
                 <p>Mọi tiến độ ôn luyện và lịch sử điểm thi thử đều được lưu tự động trên trình duyệt. Nếu đổi điện thoại hoặc máy tính, hãy dùng nút <strong>Xuất / Nhập file tiến độ (.json)</strong> ở trang Tổng quan.</p>
@@ -1664,7 +1952,16 @@
   function bindCurrentViewEvents() {
     // Dashboard events
     const dashStart = document.getElementById("dashStartPracticeBtn");
-    if (dashStart) dashStart.onclick = () => startPracticeSession();
+    if (dashStart) dashStart.onclick = () => { practiceViewMode = "setup"; startPracticeSession(); };
+
+    const dashReviewLearned = document.getElementById("dashReviewLearnedBtn");
+    if (dashReviewLearned) {
+      dashReviewLearned.onclick = () => {
+        practiceSession = null;
+        practiceViewMode = "review";
+        switchTab("practice");
+      };
+    }
 
     const dashGoExam = document.getElementById("dashGoExamBtn");
     if (dashGoExam) dashGoExam.onclick = () => switchTab("exam");
@@ -1673,7 +1970,7 @@
     if (dashRules) dashRules.onclick = showRulesModal;
 
     const dashQuickLaunch = document.getElementById("dashQuickLaunchBtn");
-    if (dashQuickLaunch) dashQuickLaunch.onclick = () => startPracticeSession();
+    if (dashQuickLaunch) dashQuickLaunch.onclick = () => { practiceViewMode = "setup"; startPracticeSession(); };
 
     document.querySelectorAll(".dash-size-btn").forEach((btn) => {
       btn.onclick = () => {
@@ -1707,11 +2004,15 @@
           try {
             const parsed = JSON.parse(String(reader.result));
             if (!Array.isArray(parsed.completedIds)) throw new Error("Invalid");
+            const completedIds = [...new Set(parsed.completedIds)].filter((id) => QUESTION_MAP.has(id));
+            const wrongIds = Array.isArray(parsed.wrongIds) ? [...new Set(parsed.wrongIds)].filter((id) => QUESTION_MAP.has(id)) : [];
+            const rawStudied = Array.isArray(parsed.studiedIds) ? parsed.studiedIds : [];
             state = {
               ...defaultState(),
               ...parsed,
-              completedIds: [...new Set(parsed.completedIds)].filter((id) => QUESTION_MAP.has(id)),
-              wrongIds: Array.isArray(parsed.wrongIds) ? [...new Set(parsed.wrongIds)].filter((id) => QUESTION_MAP.has(id)) : [],
+              studiedIds: [...new Set([...rawStudied, ...completedIds, ...wrongIds])].filter((id) => QUESTION_MAP.has(id)).sort((a, b) => a - b),
+              completedIds,
+              wrongIds,
               settings: { ...defaultState().settings, ...(parsed.settings || {}) }
             };
             saveState();
@@ -1749,6 +2050,115 @@
         };
       };
     }
+
+    // Practice Sub-navigation & Learned Review events
+    const pracTabSetup = document.getElementById("practiceTabSetupBtn");
+    if (pracTabSetup) pracTabSetup.onclick = () => { practiceViewMode = "setup"; render(); };
+
+    const pracTabReview = document.getElementById("practiceTabReviewBtn");
+    if (pracTabReview) pracTabReview.onclick = () => { practiceViewMode = "review"; render(); };
+
+    const revStartFirst = document.getElementById("reviewStartFirstBtn");
+    if (revStartFirst) revStartFirst.onclick = () => { practiceViewMode = "setup"; startPracticeSession(); };
+
+    const revModeList = document.getElementById("reviewModeListBtn");
+    if (revModeList) revModeList.onclick = () => { reviewState.displayMode = "list"; render(); };
+
+    const revModeCard = document.getElementById("reviewModeCardBtn");
+    if (revModeCard) revModeCard.onclick = () => { reviewState.displayMode = "card"; render(); };
+
+    const revSearch = document.getElementById("reviewSearchInput");
+    if (revSearch) {
+      revSearch.oninput = (e) => {
+        const pos = e.target.selectionStart;
+        reviewState.search = e.target.value;
+        reviewState.cardIndex = 0;
+        render();
+        const fresh = document.getElementById("reviewSearchInput");
+        if (fresh) {
+          fresh.focus();
+          fresh.setSelectionRange(pos, pos);
+        }
+      };
+    }
+
+    const revCh = document.getElementById("reviewChapterSelect");
+    if (revCh) revCh.onchange = (e) => { reviewState.chapter = e.target.value; reviewState.cardIndex = 0; render(); };
+
+    const revLv = document.getElementById("reviewLevelSelect");
+    if (revLv) revLv.onchange = (e) => { reviewState.level = e.target.value; reviewState.cardIndex = 0; render(); };
+
+    const revSt = document.getElementById("reviewStatusSelect");
+    if (revSt) revSt.onchange = (e) => { reviewState.status = e.target.value; reviewState.cardIndex = 0; render(); };
+
+    const revToggleHide = document.getElementById("reviewToggleHideBtn");
+    if (revToggleHide) {
+      revToggleHide.onclick = () => {
+        reviewState.hideAnswers = !reviewState.hideAnswers;
+        reviewState.revealedIds = new Set();
+        render();
+      };
+    }
+
+    document.querySelectorAll(".review-retest-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const size = Number(btn.dataset.size);
+        const filteredIds = getLearnedReviewQuestions().map((q) => q.id);
+        const picked = shuffleArray(filteredIds).slice(0, size);
+        if (picked.length > 0) startPracticeSession(picked);
+      };
+    });
+
+    document.querySelectorAll(".review-jump-btn").forEach((btn) => {
+      btn.onclick = () => {
+        reviewState.cardIndex = Number(btn.dataset.index);
+        render();
+      };
+    });
+
+    const revRevealCard = document.getElementById("reviewRevealCardBtn");
+    if (revRevealCard) {
+      revRevealCard.onclick = () => {
+        const filtered = getLearnedReviewQuestions();
+        const q = filtered[reviewState.cardIndex];
+        if (q) reviewState.revealedIds.add(q.id);
+        render();
+      };
+    }
+
+    document.querySelectorAll(".review-reveal-list-btn").forEach((btn) => {
+      btn.onclick = () => {
+        reviewState.revealedIds.add(Number(btn.dataset.qid));
+        render();
+      };
+    });
+
+    const revPrev = document.getElementById("reviewCardPrevBtn");
+    if (revPrev) {
+      revPrev.onclick = () => {
+        if (reviewState.cardIndex > 0) {
+          reviewState.cardIndex -= 1;
+          render();
+        }
+      };
+    }
+
+    const revNext = document.getElementById("reviewCardNextBtn");
+    if (revNext) {
+      revNext.onclick = () => {
+        const filtered = getLearnedReviewQuestions();
+        if (reviewState.cardIndex < filtered.length - 1) {
+          reviewState.cardIndex += 1;
+          render();
+        }
+      };
+    }
+
+    document.querySelectorAll(".review-retest-single-btn").forEach((btn) => {
+      btn.onclick = () => {
+        startPracticeSession([Number(btn.dataset.qid)]);
+      };
+    });
 
     // Practice Setup events
     document.querySelectorAll(".setup-size-btn").forEach((btn) => {
@@ -1808,7 +2218,9 @@
       btn.onclick = () => {
         const i = Number(btn.dataset.index);
         practiceSession.studyIndex = i;
-        practiceSession.viewedIds.add(practiceSession.questionIds[i]);
+        const qId = practiceSession.questionIds[i];
+        practiceSession.viewedIds.add(qId);
+        markStudied(qId);
         render();
       };
     });
@@ -1818,7 +2230,9 @@
       studyPrev.onclick = () => {
         if (practiceSession.studyIndex > 0) {
           practiceSession.studyIndex -= 1;
-          practiceSession.viewedIds.add(practiceSession.questionIds[practiceSession.studyIndex]);
+          const qId = practiceSession.questionIds[practiceSession.studyIndex];
+          practiceSession.viewedIds.add(qId);
+          markStudied(qId);
           render();
         }
       };
@@ -1829,7 +2243,9 @@
       studyNext.onclick = () => {
         if (practiceSession.studyIndex < practiceSession.questionIds.length - 1) {
           practiceSession.studyIndex += 1;
-          practiceSession.viewedIds.add(practiceSession.questionIds[practiceSession.studyIndex]);
+          const qId = practiceSession.questionIds[practiceSession.studyIndex];
+          practiceSession.viewedIds.add(qId);
+          markStudied(qId);
           render();
         }
       };
@@ -2068,21 +2484,7 @@
     const pracFilteredBtn = document.getElementById("practiceFilteredBtn");
     if (pracFilteredBtn) {
       pracFilteredBtn.onclick = () => {
-        const completedSet = new Set(state.completedIds);
-        const wrongSet = new Set(state.wrongIds);
-        const term = bankFilters.search.trim().toLowerCase();
-        const filtered = QUESTIONS.filter((q) => {
-          if (bankFilters.chapter !== "all" && q.chapter !== Number(bankFilters.chapter)) return false;
-          if (bankFilters.level !== "all" && q.level !== Number(bankFilters.level)) return false;
-          if (bankFilters.status === "done" && !completedSet.has(q.id)) return false;
-          if (bankFilters.status === "pending" && completedSet.has(q.id)) return false;
-          if (bankFilters.status === "wrong" && !wrongSet.has(q.id)) return false;
-          if (term) {
-            const hay = `${q.id} ${q.question} ${q.options.A} ${q.options.B} ${q.options.C} ${q.options.D} ${q.note}`.toLowerCase();
-            if (!hay.includes(term)) return false;
-          }
-          return true;
-        });
+        const filtered = getBankFilteredQuestions();
         const ids = filtered.slice(0, state.settings.batchSize).map((q) => q.id);
         if (ids.length > 0) startPracticeSession(ids);
       };
@@ -2124,6 +2526,9 @@
           if (e.key === "ArrowRight") document.getElementById("testNextBtn")?.click();
           if (e.key === "ArrowLeft") document.getElementById("testPrevBtn")?.click();
         }
+      } else if (activeTab === "practice" && !practiceSession && practiceViewMode === "review" && reviewState.displayMode === "card") {
+        if (e.key === "ArrowRight") document.getElementById("reviewCardNextBtn")?.click();
+        if (e.key === "ArrowLeft") document.getElementById("reviewCardPrevBtn")?.click();
       } else if (activeTab === "exam" && examSession && examSession.phase === "active") {
         if (e.key === "ArrowRight") document.getElementById("examNextBtn")?.click();
         if (e.key === "ArrowLeft") document.getElementById("examPrevBtn")?.click();
