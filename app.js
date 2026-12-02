@@ -16,11 +16,12 @@
     studiedIds: [],
     completedIds: [],
     wrongIds: [],
+    markedIds: [],
     attempts: {}, // { [id]: { correct: number, wrong: number } }
     examHistory: [], // { id, date, score, correctCount, total, durationSec }
     settings: {
       batchSize: 10,
-      sourceMode: "uncompleted", // uncompleted | wrong | all
+      sourceMode: "uncompleted", // uncompleted | marked | wrong | all
       chapterFilter: "all",
       levelFilter: "all",
       shuffleInTest: true,
@@ -72,6 +73,9 @@
       const wrongIds = Array.isArray(parsed.wrongIds)
         ? [...new Set(parsed.wrongIds)].filter((id) => QUESTION_MAP.has(id))
         : [];
+      const markedIds = Array.isArray(parsed.markedIds)
+        ? [...new Set(parsed.markedIds)].filter((id) => QUESTION_MAP.has(id)).sort((a, b) => a - b)
+        : [];
       const rawStudied = Array.isArray(parsed.studiedIds) ? parsed.studiedIds : [];
       const studiedIds = [...new Set([...rawStudied, ...completedIds, ...wrongIds])]
         .filter((id) => QUESTION_MAP.has(id))
@@ -82,6 +86,7 @@
         studiedIds,
         completedIds,
         wrongIds,
+        markedIds,
         attempts: parsed.attempts && typeof parsed.attempts === "object" ? parsed.attempts : {},
         examHistory: Array.isArray(parsed.examHistory) ? parsed.examHistory : [],
         settings: { ...base.settings, ...(parsed.settings || {}) }
@@ -223,14 +228,46 @@
   function getFilteredPool(settings = state.settings) {
     const completedSet = new Set(state.completedIds);
     const wrongSet = new Set(state.wrongIds);
+    const markedSet = new Set(state.markedIds);
 
     return QUESTIONS.filter((q) => {
       if (settings.chapterFilter !== "all" && q.chapter !== Number(settings.chapterFilter)) return false;
       if (settings.levelFilter !== "all" && q.level !== Number(settings.levelFilter)) return false;
       if (settings.sourceMode === "uncompleted" && completedSet.has(q.id)) return false;
+      if (settings.sourceMode === "marked" && !markedSet.has(q.id)) return false;
       if (settings.sourceMode === "wrong" && !wrongSet.has(q.id)) return false;
       return true;
     });
+  }
+
+  function isMarked(qId) {
+    return state.markedIds.includes(qId);
+  }
+
+  function toggleMarked(qId) {
+    const set = new Set(state.markedIds);
+    let added = false;
+    if (set.has(qId)) {
+      set.delete(qId);
+    } else {
+      set.add(qId);
+      added = true;
+    }
+    state.markedIds = Array.from(set).sort((a, b) => a - b);
+    saveState();
+    showToast(
+      added ? `Đã đánh dấu Câu #${qId} vào mục cần ôn lại.` : `Đã bỏ đánh dấu Câu #${qId}.`,
+      added ? "success" : "default"
+    );
+  }
+
+  function renderMarkButton(qId, compact = false) {
+    const marked = isMarked(qId);
+    return `
+      <button type="button" class="btn btn-sm mark-toggle-btn ${marked ? "btn-mark-active" : "btn-outline"}" data-qid="${qId}" title="Đánh dấu câu khó nhớ / chưa chắc chắn để ôn lại sau">
+        ${marked ? "★ Đã đánh dấu ôn lại" : (compact ? "☆ Đánh dấu" : "☆ Đánh dấu cần ôn")}
+      </button>
+    `;
   }
 
   function buildOptionOrder(question, shouldShuffle) {
@@ -732,12 +769,17 @@
             <div class="stat-sub">${pct}% toàn ngân hàng</div>
           </div>
           <div class="stat-card">
-            <div class="stat-label">Còn lại cần học</div>
-            <div class="stat-value">${remaining}</div>
-            <div class="stat-sub">Để mở khóa Thi thử 50 câu</div>
+            <div class="stat-label">Đã đánh dấu ôn lại</div>
+            <div class="stat-value" style="color:var(--warning);">${state.markedIds.length}</div>
+            <div class="stat-sub">
+              ${state.markedIds.length > 0
+                ? `<button type="button" class="link-inline-btn" id="dashPracticeMarkedBtn">Ôn ngay ${state.markedIds.length} câu này →</button>`
+                : `Đánh dấu ★ câu khó nhớ để ôn lại`
+              }
+            </div>
           </div>
           <div class="stat-card">
-            <div class="stat-label">Câu cần ôn lại</div>
+            <div class="stat-label">Câu từng làm sai</div>
             <div class="stat-value" style="color:${wrongCount > 0 ? "var(--danger)" : "var(--text)"};">${wrongCount}</div>
             <div class="stat-sub">${wrongCount > 0 ? "Từng trả lời sai khi kiểm tra" : "Chưa có câu sai tồn đọng"}</div>
           </div>
@@ -841,13 +883,15 @@
     const studiedSet = new Set(state.studiedIds);
     const completedSet = new Set(state.completedIds);
     const wrongSet = new Set(state.wrongIds);
+    const markedSet = new Set(state.markedIds);
     const term = reviewState.search.trim().toLowerCase();
 
     return QUESTIONS.filter((q) => {
-      if (!studiedSet.has(q.id)) return false;
+      if (!studiedSet.has(q.id) && !markedSet.has(q.id)) return false;
       if (reviewState.chapter !== "all" && q.chapter !== Number(reviewState.chapter)) return false;
       if (reviewState.level !== "all" && q.level !== Number(reviewState.level)) return false;
       if (reviewState.status === "done" && !completedSet.has(q.id)) return false;
+      if (reviewState.status === "marked" && !markedSet.has(q.id)) return false;
       if (reviewState.status === "wrong" && !wrongSet.has(q.id)) return false;
       if (term) {
         const hay = `${q.id} ${q.question} ${q.options.A} ${q.options.B} ${q.options.C} ${q.options.D} ${q.note}`.toLowerCase();
@@ -858,14 +902,14 @@
   }
 
   function renderLearnedReview() {
-    const totalStudied = state.studiedIds.length;
-    if (totalStudied === 0) {
+    const totalLearnedOrMarked = new Set([...state.studiedIds, ...state.markedIds]).size;
+    if (totalLearnedOrMarked === 0) {
       return `
         <section class="card lock-hero">
           <div class="lock-icon-circle" style="background:var(--primary-soft);color:var(--primary);border-color:rgba(79,70,229,0.25);" aria-hidden="true">📖</div>
           <h2 style="margin:0 0 8px;font-size:21px;">Bạn chưa có câu hỏi nào đã học</h2>
           <p style="margin:0 auto 20px;max-width:52ch;color:var(--text-secondary);">
-            Mỗi khi bạn mở xem hoặc hoàn thành một lượt học (5, 10 hoặc 20 câu), tất cả câu hỏi đó sẽ được lưu vào đây để bạn xem lại đáp án, ghi chú hoặc kiểm tra lại bất cứ lúc nào.
+            Mỗi khi bạn mở xem hoặc hoàn thành một lượt học (5, 10 hoặc 20 câu), tất cả câu hỏi đó sẽ được lưu vào đây để bạn xem lại đáp án, đánh dấu câu khó nhớ (★) hoặc kiểm tra lại bất cứ lúc nào.
           </p>
           <button class="btn btn-primary" type="button" id="reviewStartFirstBtn">Bắt đầu học lượt đầu tiên →</button>
         </section>
@@ -883,9 +927,9 @@
         <section class="card">
           <div class="section-header">
             <div>
-              <h2 class="section-title">Xem lại những câu đã học (${totalStudied} câu)</h2>
+              <h2 class="section-title">Xem lại câu đã học & câu đánh dấu (${totalLearnedOrMarked} câu)</h2>
               <p class="section-subtitle">
-                Đã hoàn thành: <strong>${state.completedIds.length}</strong> câu • Cần ôn thêm: <strong>${state.wrongIds.length}</strong> câu
+                Đã hoàn thành: <strong>${state.completedIds.length}</strong> • Đã đánh dấu ôn: <strong style="color:var(--warning);">${state.markedIds.length}</strong> • Từng làm sai: <strong>${state.wrongIds.length}</strong>
               </p>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
@@ -905,24 +949,35 @@
               ${META.levels.map((l) => `<option value="${l.id}" ${String(reviewState.level) === String(l.id) ? "selected" : ""}>${escapeHtml(l.name)}</option>`).join("")}
             </select>
             <select id="reviewStatusSelect" class="select-input">
-              <option value="all" ${reviewState.status === "all" ? "selected" : ""}>Tất cả đã học (${totalStudied})</option>
-              <option value="done" ${reviewState.status === "done" ? "selected" : ""}>Đã hoàn thành (${state.completedIds.length})</option>
-              <option value="wrong" ${reviewState.status === "wrong" ? "selected" : ""}>Từng làm sai (${state.wrongIds.length})</option>
+              <option value="all" ${reviewState.status === "all" ? "selected" : ""}>Tất cả đã học (${totalLearnedOrMarked})</option>
+              <option value="marked" ${reviewState.status === "marked" ? "selected" : ""}>★ Đã đánh dấu ôn (${state.markedIds.length})</option>
+              <option value="done" ${reviewState.status === "done" ? "selected" : ""}>✓ Đã hoàn thành (${state.completedIds.length})</option>
+              <option value="wrong" ${reviewState.status === "wrong" ? "selected" : ""}>! Từng làm sai (${state.wrongIds.length})</option>
             </select>
           </div>
 
           <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-radius:12px;background:var(--bg-soft);border:1px solid var(--border);">
-            <button class="btn btn-secondary btn-sm" type="button" id="reviewToggleHideBtn">
-              ${reviewState.hideAnswers ? "👁 Hiện tất cả đáp án & Ghi chú" : "🙈 Ẩn đáp án để tự nhẩm lại"}
-            </button>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+              <button class="btn btn-secondary btn-sm" type="button" id="reviewToggleHideBtn">
+                ${reviewState.hideAnswers ? "👁 Hiện tất cả đáp án & Ghi chú" : "🙈 Ẩn đáp án để tự nhẩm lại"}
+              </button>
+              <button class="btn btn-sm ${reviewState.status === "marked" ? "btn-mark-active" : "btn-outline"}" type="button" id="reviewFilterMarkedOnlyBtn">
+                ★ Chỉ xem câu đã đánh dấu (${state.markedIds.length})
+              </button>
+            </div>
             ${filtered.length > 0 ? `
               <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
-                <span style="font-size:12.5px;color:var(--text-muted);font-weight:600;">Kiểm tra nhanh từ mục lọc:</span>
+                <span style="font-size:12.5px;color:var(--text-muted);font-weight:600;">Ôn & Kiểm tra nhanh:</span>
                 ${[5, 10, 20].map((sz) => `
                   <button type="button" class="btn btn-outline btn-sm review-retest-btn" data-size="${sz}">
-                    Ôn & Thi ${Math.min(sz, filtered.length)} câu
+                    ${Math.min(sz, filtered.length)} câu
                   </button>
                 `).join("")}
+                ${state.markedIds.length > 0 ? `
+                  <button type="button" class="btn btn-primary btn-sm" id="reviewPracticeAllMarkedBtn">
+                    ★ Ôn tất cả câu đánh dấu (${state.markedIds.length})
+                  </button>
+                ` : ""}
               </div>
             ` : ""}
           </div>
@@ -930,7 +985,7 @@
 
         ${filtered.length === 0 ? `
           <section class="card" style="text-align:center;padding:30px 18px;">
-            <p style="margin:0;color:var(--text-muted);">Không tìm thấy câu đã học nào khớp bộ lọc hiện tại.</p>
+            <p style="margin:0;color:var(--text-muted);">Không tìm thấy câu nào khớp bộ lọc hiện tại. Bạn có thể bấm nút <strong>☆ Đánh dấu cần ôn</strong> trên bất kỳ câu nào để thêm vào danh sách ôn lại.</p>
           </section>
         ` : reviewState.displayMode === "card" ? renderLearnedReviewCard(filtered, safeIdx, completedSet, wrongSet) : renderLearnedReviewList(filtered, completedSet, wrongSet)}
       </div>
@@ -950,12 +1005,12 @@
       <div class="stack">
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
-            <span style="font-size:13px;font-weight:700;color:var(--text-secondary);">Thẻ ${idx + 1} / ${filtered.length} câu đã học</span>
+            <span style="font-size:13px;font-weight:700;color:var(--text-secondary);">Thẻ ${idx + 1} / ${filtered.length} câu</span>
             <span style="font-size:12px;color:var(--text-muted);">Bấm số câu để nhảy nhanh</span>
           </div>
           <div class="palette-strip">
             ${filtered.map((item, i) => `
-              <button type="button" class="q-dot review-jump-btn ${i === idx ? "current" : ""}" data-index="${i}">#${item.id}</button>
+              <button type="button" class="q-dot review-jump-btn ${i === idx ? "current" : ""} ${isMarked(item.id) ? "flagged" : ""}" data-index="${i}">#${item.id}</button>
             `).join("")}
           </div>
         </div>
@@ -968,7 +1023,10 @@
               <span class="badge badge-neutral">${escapeHtml(ch.shortName)}</span>
               ${isDone ? `<span class="badge badge-success">✓ Đã hoàn thành</span>` : isWrong ? `<span class="badge badge-danger">! Cần ôn thêm</span>` : `<span class="badge badge-info">Đã xem</span>`}
             </div>
-            ${stat ? `<span style="font-size:12.5px;color:var(--text-muted);">Đúng ${stat.correct} • Sai ${stat.wrong}</span>` : ""}
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              ${stat ? `<span style="font-size:12.5px;color:var(--text-muted);">Đúng ${stat.correct} • Sai ${stat.wrong}</span>` : ""}
+              ${renderMarkButton(q.id)}
+            </div>
           </div>
 
           <h2 class="question-text">${escapeHtml(q.question)}</h2>
@@ -1024,7 +1082,10 @@
                   <span class="badge badge-neutral">${escapeHtml(ch.shortName)}</span>
                   ${isDone ? `<span class="badge badge-success">✓ Đã hoàn thành</span>` : isWrong ? `<span class="badge badge-danger">! Cần ôn thêm</span>` : `<span class="badge badge-info">Đã xem</span>`}
                 </div>
-                ${stat ? `<span style="font-size:12px;color:var(--text-muted);">Lịch sử: ${stat.correct} đúng / ${stat.wrong} sai</span>` : ""}
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  ${stat ? `<span style="font-size:12px;color:var(--text-muted);">${stat.correct} đúng / ${stat.wrong} sai</span>` : ""}
+                  ${renderMarkButton(q.id, true)}
+                </div>
               </div>
               <div style="font-weight:700;font-size:15.5px;margin-bottom:12px;">${escapeHtml(q.question)}</div>
               <div class="options-list">
@@ -1086,6 +1147,7 @@
                 <label class="form-label" for="sourceModeSelect">2. Nguồn câu hỏi</label>
                 <select id="sourceModeSelect" class="select-input">
                   <option value="uncompleted" ${state.settings.sourceMode === "uncompleted" ? "selected" : ""}>Ưu tiên câu chưa hoàn thành (${TOTAL_QUESTIONS - doneCount})</option>
+                  <option value="marked" ${state.settings.sourceMode === "marked" ? "selected" : ""}>★ Chỉ câu đã đánh dấu ôn lại (${state.markedIds.length})</option>
                   <option value="wrong" ${state.settings.sourceMode === "wrong" ? "selected" : ""}>Chỉ câu từng làm sai (${wrongCount})</option>
                   <option value="all" ${state.settings.sourceMode === "all" ? "selected" : ""}>Tất cả câu (kể cả đã học)</option>
                 </select>
@@ -1136,6 +1198,21 @@
             </div>
           </div>
         </section>
+
+        ${state.markedIds.length > 0 ? `
+          <section class="card" style="border-color:rgba(245,158,11,0.4);">
+            <div class="section-header" style="margin-bottom:0;">
+              <div>
+                <h3 class="section-title" style="font-size:16px;">★ Bạn đã đánh dấu ${state.markedIds.length} câu cần ôn lại</h3>
+                <p class="section-subtitle">Những câu khó nhớ hoặc chưa chắc chắn bạn đánh dấu sẽ tập trung ở đây để ôn nhanh</p>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-outline btn-sm" type="button" id="setupViewMarkedBtn">Xem danh sách</button>
+                <button class="btn btn-primary btn-sm" type="button" id="practiceMarkedQuickBtn">Ôn ngay ${Math.min(state.settings.batchSize, state.markedIds.length)} câu đánh dấu</button>
+              </div>
+            </div>
+          </section>
+        ` : ""}
 
         ${wrongCount > 0 ? `
           <section class="card" style="border-color:rgba(239,68,68,0.3);">
@@ -1199,7 +1276,10 @@
               <span class="badge ${getLevelBadgeClass(q.level)}">${escapeHtml(lv.name)}</span>
               <span class="badge badge-neutral">${escapeHtml(ch.shortName)}</span>
             </div>
-            <span style="font-size:13px;font-weight:700;color:var(--primary);">Thẻ ${idx + 1} / ${ids.length}</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:13px;font-weight:700;color:var(--primary);">Thẻ ${idx + 1} / ${ids.length}</span>
+              ${renderMarkButton(q.id, true)}
+            </div>
           </div>
 
           <h2 class="question-text">${escapeHtml(q.question)}</h2>
@@ -1362,9 +1442,12 @@
                 <div class="review-item ${item.isCorrect ? "is-correct" : "is-wrong"}">
                   <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
                     <span class="badge badge-neutral">Câu ${i + 1} (Mã #${q.id})</span>
-                    <span class="badge ${item.isCorrect ? "badge-success" : "badge-danger"}">
-                      ${item.isCorrect ? "✓ Chính xác" : "✕ Chưa đúng"}
-                    </span>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      ${renderMarkButton(q.id, true)}
+                      <span class="badge ${item.isCorrect ? "badge-success" : "badge-danger"}">
+                        ${item.isCorrect ? "✓ Chính xác" : "✕ Chưa đúng"}
+                      </span>
+                    </div>
                   </div>
                   <div style="font-weight:700;margin-bottom:8px;">${escapeHtml(q.question)}</div>
                   ${!item.isCorrect ? `
